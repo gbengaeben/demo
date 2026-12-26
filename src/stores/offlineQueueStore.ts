@@ -7,7 +7,11 @@ import {
   StoragePersistenceError,
   isVolatileStorageMode,
   reportStorageFailure,
+  safeLocalStorageGetItem,
+  safeLocalStorageSetItem,
 } from '@/lib/storageResilience';
+import { serializeVersionedValue } from '@/lib/versionedStorage';
+import { transactionStorageError } from '@/lib/appCompatibility';
 import { create } from 'zustand';
 import {
   addEntry,
@@ -15,7 +19,7 @@ import {
   enforceQueueCap,
   isOfflineEntry,
   loadOfflineQueue,
-  saveOfflineQueue,
+  OFFLINE_QUEUE_STORAGE_KEY,
   type OfflineEntryPayload,
   type OfflineQueueEntry,
   type OfflineWorkKind,
@@ -73,7 +77,13 @@ function readStoredEntries(): OfflineQueueEntry[] {
   const storage = storageOrNull();
   if (!storage) return [];
   try {
-    const entries = loadOfflineQueue(storage);
+    const pending = safeLocalStorageGetItem(OFFLINE_QUEUE_STORAGE_KEY);
+    if (pending === null) return [];
+    const entries = loadOfflineQueue({
+      getItem: () => pending,
+      setItem: () => undefined,
+      removeItem: () => undefined,
+    });
     // Belt-and-braces: the loader already validates, but never let a bad
     // entry shape reach the store. Cap oversized (corrupt/legacy) state with
     // the same prune-oldest-terminal-first rule as live adds.
@@ -84,11 +94,13 @@ function readStoredEntries(): OfflineQueueEntry[] {
 }
 
 function persistEntries(entries: OfflineQueueEntry[]): void {
-  const storage = storageOrNull();
-  if (!storage) {
-    throw reportStorageFailure(new Error('localStorage is unavailable'), 'persist offline queue');
+  const compatibilityError = transactionStorageError();
+  if (compatibilityError) {
+    throw reportStorageFailure(new Error(compatibilityError), 'persist offline queue');
   }
-  saveOfflineQueue(storage, entries);
+  // safeLocalStorageSetItem buffers failed writes and flushes them on recovery,
+  // so offline-queue removals/reconciliations survive a storage outage + retry.
+  safeLocalStorageSetItem(OFFLINE_QUEUE_STORAGE_KEY, serializeVersionedValue(entries));
 }
 
 function requestQueueSync(): void {

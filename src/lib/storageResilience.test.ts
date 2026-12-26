@@ -8,6 +8,7 @@ import {
   probePersistentStorage,
   reportStorageFailure,
   safeLocalStorageGetItem,
+  safeLocalStorageRemoveItem,
   safeLocalStorageSetItem,
   syncStorageHealth,
 } from './storageResilience';
@@ -237,5 +238,126 @@ describe('storageResilience', () => {
     expect(resilient.getItem('k')).toBe('new');
     // The buffered value is not overwritten by the stale persisted value.
     expect(resilient.getItem('k')).toBe('new');
+  });
+
+  it('keeps a second outage after recovery with the same resilient adapter', () => {
+    const persisted = new MemoryStorage();
+    let writable = false;
+    const flaky = {
+      getItem: (key: string) => persisted.getItem(key),
+      setItem: (key: string, value: string) => {
+        if (!writable) {
+          throw Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+        }
+        persisted.setItem(key, value);
+      },
+      removeItem: (key: string) => persisted.removeItem(key),
+      clear: () => persisted.clear(),
+      key: (index: number) => persisted.key(index),
+      get length() {
+        return persisted.length;
+      },
+    } as unknown as Storage;
+    vi.stubGlobal('localStorage', flaky);
+
+    const resilient = createResilientStorage('wraith-activity-storage');
+    resilient.setItem('state', 'first');
+    expect(getStorageHealth().volatile).toBe(true);
+
+    writable = true;
+    expect(syncStorageHealth().volatile).toBe(false);
+    expect(persisted.getItem('state')).toBe('first');
+
+    writable = false;
+    resilient.setItem('state', 'second');
+    expect(getStorageHealth().volatile).toBe(true);
+    expect(resilient.getItem('state')).toBe('second');
+
+    writable = true;
+    expect(syncStorageHealth().volatile).toBe(false);
+    expect(persisted.getItem('state')).toBe('second');
+
+    // Simulate reload: the second value must be readable through a new adapter.
+    clearVolatileMemory();
+    markStorageHealthy();
+    expect(createResilientStorage('wraith-activity-storage').getItem('state')).toBe('second');
+  });
+
+  it.each([
+    [
+      'resilient storage',
+      (adapter: ReturnType<typeof createResilientStorage>) => adapter.removeItem('k'),
+    ],
+    ['safeLocalStorage', () => safeLocalStorageRemoveItem('k')],
+  ])('flushes a pending %s deletion after a failed removeItem', (_name, remove) => {
+    const persisted = new MemoryStorage();
+    persisted.setItem('k', 'stale');
+    let writable = true;
+    const flaky = {
+      getItem: (key: string) => persisted.getItem(key),
+      setItem: (key: string, value: string) => {
+        if (!writable) {
+          throw Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+        }
+        persisted.setItem(key, value);
+      },
+      removeItem: (key: string) => {
+        if (!writable) {
+          throw Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+        }
+        persisted.removeItem(key);
+      },
+      clear: () => persisted.clear(),
+      key: (index: number) => persisted.key(index),
+      get length() {
+        return persisted.length;
+      },
+    } as unknown as Storage;
+    vi.stubGlobal('localStorage', flaky);
+
+    const resilient = createResilientStorage('test-store');
+    writable = false;
+    remove(resilient);
+    expect(getStorageHealth().volatile).toBe(true);
+
+    writable = true;
+    expect(syncStorageHealth().volatile).toBe(false);
+    expect(persisted.getItem('k')).toBeNull();
+    expect(resilient.getItem('k')).toBeNull();
+  });
+
+  it('does not write back cached healthy values when recovering from a later outage', () => {
+    const persisted = new MemoryStorage();
+    persisted.setItem('k', 'initial');
+    let writable = true;
+    const flaky = {
+      getItem: (key: string) => persisted.getItem(key),
+      setItem: (key: string, value: string) => {
+        if (!writable) {
+          throw Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+        }
+        persisted.setItem(key, value);
+      },
+      removeItem: (key: string) => persisted.removeItem(key),
+      clear: () => persisted.clear(),
+      key: (index: number) => persisted.key(index),
+      get length() {
+        return persisted.length;
+      },
+    } as unknown as Storage;
+    vi.stubGlobal('localStorage', flaky);
+
+    const resilient = createResilientStorage('test-store');
+    expect(resilient.getItem('k')).toBe('initial');
+    persisted.setItem('k', 'other-tab-update');
+
+    writable = false;
+    resilient.setItem('pending', 'buffered');
+    expect(getStorageHealth().volatile).toBe(true);
+
+    writable = true;
+    expect(syncStorageHealth().volatile).toBe(false);
+    expect(persisted.getItem('k')).toBe('other-tab-update');
+    expect(persisted.getItem('pending')).toBe('buffered');
   });
 });

@@ -44,6 +44,7 @@ const DEFAULT_HEALTH: StorageHealth = {
 let health: StorageHealth = { ...DEFAULT_HEALTH };
 const listeners = new Set<() => void>();
 const memoryStores = new Map<string, Map<string, string>>();
+const volatileDeletions = new Map<string, Set<string>>();
 
 function emit(): void {
   listeners.forEach((listener) => listener());
@@ -156,12 +157,35 @@ export function markStorageHealthy(): void {
   setHealth({ ...DEFAULT_HEALTH });
 }
 
+function volatileDeletionSet(name: string): Set<string> {
+  let keys = volatileDeletions.get(name);
+  if (!keys) {
+    keys = new Set<string>();
+    volatileDeletions.set(name, keys);
+  }
+  return keys;
+}
+
+function bufferVolatileDeletion(name: string, key: string): void {
+  memoryStore(name).delete(key);
+  volatileDeletionSet(name).add(key);
+}
+
+function clearVolatileDeletion(name: string, key: string): void {
+  const keys = volatileDeletions.get(name);
+  if (!keys) return;
+  keys.delete(key);
+  if (keys.size === 0) volatileDeletions.delete(name);
+}
+
 export function clearVolatileMemory(name?: string): void {
   if (name) {
     memoryStores.delete(name);
+    volatileDeletions.delete(name);
     return;
   }
   memoryStores.clear();
+  volatileDeletions.clear();
 }
 
 function getBrowserStorage(): Storage | null {
@@ -203,10 +227,19 @@ export function flushVolatileMemoryToStorage(
       pendingWrites.push({ storeName, key, value });
     }
   }
+  const pendingDeletions: Array<{ storeName: string; key: string }> = [];
+  for (const [storeName, keys] of volatileDeletions.entries()) {
+    for (const key of keys) {
+      pendingDeletions.push({ storeName, key });
+    }
+  }
 
   try {
     for (const entry of pendingWrites) {
       storage.setItem(entry.key, entry.value);
+    }
+    for (const entry of pendingDeletions) {
+      storage.removeItem(entry.key);
     }
   } catch (error) {
     reportStorageFailure(error, 'flush volatile memory');
@@ -214,21 +247,24 @@ export function flushVolatileMemoryToStorage(
   }
 
   for (const entry of pendingWrites) {
-    const store = memoryStores.get(entry.storeName);
-    store?.delete(entry.key);
-    if (store && store.size === 0) memoryStores.delete(entry.storeName);
+    memoryStores.get(entry.storeName)?.delete(entry.key);
+  }
+  for (const entry of pendingDeletions) {
+    clearVolatileDeletion(entry.storeName, entry.key);
   }
 
   markStorageHealthy();
   return true;
 }
 
+function hasPendingVolatileWork(): boolean {
+  return volatileDeletions.size > 0 || [...memoryStores.values()].some((store) => store.size > 0);
+}
+
 function recoverStorageAfterWrite(storage: Storage): void {
-  for (const store of memoryStores.values()) {
-    if (store.size > 0) {
-      flushVolatileMemoryToStorage(storage);
-      return;
-    }
+  if (hasPendingVolatileWork()) {
+    flushVolatileMemoryToStorage(storage);
+    return;
   }
   markStorageHealthy();
 }
@@ -243,7 +279,7 @@ export function syncStorageHealth(): StorageHealth {
     reportStorageFailure(new Error('localStorage rejected a probe write'));
     return health;
   }
-  if (memoryStores.size > 0) {
+  if (hasPendingVolatileWork()) {
     flushVolatileMemoryToStorage(storage);
     return health;
   }
@@ -282,9 +318,11 @@ export function safeLocalStorageSetItem(key: string, value: string): void {
   try {
     storage.setItem(key, value);
     memoryStore('localStorage').delete(key);
+    clearVolatileDeletion('localStorage', key);
     if (health.volatile) recoverStorageAfterWrite(storage);
   } catch (error) {
     memoryStore('localStorage').set(key, value);
+    clearVolatileDeletion('localStorage', key);
     throw reportStorageFailure(error, `write ${key}`);
   }
 }
@@ -292,10 +330,15 @@ export function safeLocalStorageSetItem(key: string, value: string): void {
 export function safeLocalStorageRemoveItem(key: string): void {
   memoryStore('localStorage').delete(key);
   const storage = getBrowserStorage();
-  if (!storage) return;
+  if (!storage) {
+    bufferVolatileDeletion('localStorage', key);
+    return;
+  }
   try {
     storage.removeItem(key);
+    clearVolatileDeletion('localStorage', key);
   } catch (error) {
+    bufferVolatileDeletion('localStorage', key);
     reportStorageFailure(error, `remove ${key}`);
   }
 }
@@ -313,9 +356,12 @@ export interface ResilientStorage {
  * throw so callers that need durability can detect the failure.
  */
 export function createResilientStorage(name: string): ResilientStorage {
-  const memory = memoryStore(name);
+  // Reacquire the registered map per operation: flushVolatileMemoryToStorage()
+  // may clear maps during recovery, and a closure-held map would detach from
+  // the shared buffer on the next failed write.
   return {
     getItem(key) {
+      const memory = memoryStore(name);
       // While volatile, a newer value may be buffered in memory even when the
       // browser store still holds an older (stale) value. Prefer the pending
       // in-memory value and do not overwrite it with stale persisted data.
@@ -329,12 +375,7 @@ export function createResilientStorage(name: string): ResilientStorage {
         return memory.get(key) ?? null;
       }
       try {
-        const value = storage.getItem(key);
-        if (value !== null) {
-          memory.set(key, value);
-          return value;
-        }
-        return memory.get(key) ?? null;
+        return storage.getItem(key) ?? memory.get(key) ?? null;
       } catch (error) {
         reportStorageFailure(error, `read ${key}`);
         return memory.get(key) ?? null;
@@ -342,7 +383,9 @@ export function createResilientStorage(name: string): ResilientStorage {
     },
     setItem(key, value) {
       // Always keep the latest value in memory so the UI remains usable.
+      const memory = memoryStore(name);
       memory.set(key, value);
+      clearVolatileDeletion(name, key);
       const storage = getBrowserStorage();
       if (!storage) {
         reportStorageFailure(new Error('localStorage is unavailable'), `write ${key}`);
@@ -350,9 +393,9 @@ export function createResilientStorage(name: string): ResilientStorage {
       }
       try {
         storage.setItem(key, value);
+        memory.delete(key);
         if (health.volatile) {
           // A successful write after a failure flushes the rest of the buffer before recovery.
-          memory.delete(key);
           recoverStorageAfterWrite(storage);
         }
       } catch (error) {
@@ -360,12 +403,17 @@ export function createResilientStorage(name: string): ResilientStorage {
       }
     },
     removeItem(key) {
-      memory.delete(key);
+      memoryStore(name).delete(key);
       const storage = getBrowserStorage();
-      if (!storage) return;
+      if (!storage) {
+        bufferVolatileDeletion(name, key);
+        return;
+      }
       try {
         storage.removeItem(key);
+        clearVolatileDeletion(name, key);
       } catch (error) {
+        bufferVolatileDeletion(name, key);
         reportStorageFailure(error, `remove ${key}`);
       }
     },

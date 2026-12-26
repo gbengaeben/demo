@@ -13,7 +13,12 @@ vi.mock('./activityStore', () => ({
 }));
 
 import { MAX_OFFLINE_QUEUE_ITEMS } from '../lib/offlineQueue';
-import { clearVolatileMemory, markStorageHealthy } from '../lib/storageResilience';
+import {
+  clearVolatileMemory,
+  getStorageHealth,
+  markStorageHealthy,
+  syncStorageHealth,
+} from '../lib/storageResilience';
 import { useOfflineQueueStore } from './offlineQueueStore';
 
 class MemoryStorage {
@@ -122,6 +127,43 @@ describe('offlineQueueStore cap boundary', () => {
 
     expect(queued).toBeNull();
     expect(useOfflineQueueStore.getState().entries).toHaveLength(0);
+  });
+
+  it('flushes a queued entry removal buffered during a storage outage on recovery', async () => {
+    const storage = new MemoryStorage();
+    vi.stubGlobal('localStorage', storage);
+    resetStore();
+
+    const entry = useOfflineQueueStore.getState().enqueuePaymentIntent({
+      chain: 'stellar',
+      recipient: 'st:xlm:test-flush-remove',
+      amount: '10',
+      source: 'form',
+    });
+    expect(entry).not.toBeNull();
+    expect(JSON.parse(storage.getItem('wraith-offline-queue')!).data).toHaveLength(1);
+
+    let writable = false;
+    const originalSet = storage.setItem.bind(storage);
+    storage.setItem = (key: string, value: string) => {
+      if (key === 'wraith-offline-queue' && !writable) {
+        throw Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+      }
+      return originalSet(key, value);
+    };
+
+    useOfflineQueueStore.getState().remove(entry!.id);
+    expect(getStorageHealth().volatile).toBe(true);
+
+    writable = true;
+    expect(syncStorageHealth().volatile).toBe(false);
+    expect(JSON.parse(storage.getItem('wraith-offline-queue')!).data).toEqual([]);
+
+    clearVolatileMemory();
+    markStorageHealthy();
+    vi.resetModules();
+    const { useOfflineQueueStore: reloaded } = await import('./offlineQueueStore');
+    expect(reloaded.getState().entries).toEqual([]);
   });
 
   it('does not enqueue when storage is unavailable', () => {
