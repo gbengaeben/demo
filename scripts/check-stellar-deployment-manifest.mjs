@@ -242,18 +242,32 @@ function deepEqual(a, b) {
   );
 }
 
-function githubHeaders() {
-  return process.env.GITHUB_TOKEN
-    ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json' }
-    : { Accept: 'application/vnd.github+json' };
+function githubHeaders(url) {
+  const isApi = new URL(url).hostname === 'api.github.com';
+  return {
+    Accept: 'application/vnd.github+json',
+    ...(isApi && process.env.GITHUB_TOKEN
+      ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
+      : {}),
+  };
 }
 
 async function fetchText(url) {
-  const response = await fetch(url, { headers: githubHeaders() });
-  if (!response.ok) {
-    throw new Error(`GET ${url} failed with HTTP ${response.status}`);
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await fetch(url, { headers: githubHeaders(url) });
+      if (response.ok) return Buffer.from(await response.arrayBuffer());
+      lastError = `HTTP ${response.status}`;
+      if (response.status < 500) break;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+    }
   }
-  return Buffer.from(await response.arrayBuffer());
+  throw new Error(`GET ${url} failed (${lastError})`);
 }
 
 async function verifyCanonicalRemote(pinned, requireMerged) {

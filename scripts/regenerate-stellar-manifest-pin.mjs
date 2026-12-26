@@ -55,10 +55,7 @@ const previous = JSON.parse(fs.readFileSync(PINNED_PATH, 'utf8'));
 const sourceRef = ref ?? previous.source.ref;
 const canonicalUrl = `https://raw.githubusercontent.com/${previous.source.repo}/${commit}/${previous.source.path}`;
 
-const headers = process.env.GITHUB_TOKEN
-  ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
-  : {};
-const response = await fetch(canonicalUrl, { headers });
+const response = await fetch(canonicalUrl);
 if (!response.ok) {
   console.error(
     `regenerate-stellar-manifest: GET ${canonicalUrl} failed with HTTP ${response.status}`,
