@@ -178,6 +178,13 @@ function clearVolatileDeletion(name: string, key: string): void {
   if (keys.size === 0) volatileDeletions.delete(name);
 }
 
+function hasPendingVolatileDeletion(key: string): boolean {
+  for (const keys of volatileDeletions.values()) {
+    if (keys.has(key)) return true;
+  }
+  return false;
+}
+
 export function clearVolatileMemory(name?: string): void {
   if (name) {
     memoryStores.delete(name);
@@ -289,6 +296,7 @@ export function syncStorageHealth(): StorageHealth {
 
 export function safeLocalStorageGetItem(key: string): string | null {
   const memory = memoryStore('localStorage');
+  if (hasPendingVolatileDeletion(key)) return null;
   // While volatile, a newer value may be buffered in memory even when the
   // browser store still holds an older (stale) value. Prefer the pending
   // in-memory value so callers never observe stale persisted data.
@@ -362,6 +370,7 @@ export function createResilientStorage(name: string): ResilientStorage {
   return {
     getItem(key) {
       const memory = memoryStore(name);
+      if (hasPendingVolatileDeletion(key)) return null;
       // While volatile, a newer value may be buffered in memory even when the
       // browser store still holds an older (stale) value. Prefer the pending
       // in-memory value and do not overwrite it with stale persisted data.

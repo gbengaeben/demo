@@ -319,6 +319,8 @@ describe('storageResilience', () => {
     writable = false;
     remove(resilient);
     expect(getStorageHealth().volatile).toBe(true);
+    expect(resilient.getItem('k')).toBeNull();
+    expect(safeLocalStorageGetItem('k')).toBeNull();
 
     writable = true;
     expect(syncStorageHealth().volatile).toBe(false);
