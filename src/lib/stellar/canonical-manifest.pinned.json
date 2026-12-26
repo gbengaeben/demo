@@ -3,9 +3,9 @@
     "repo": "wraith-protocol/contracts",
     "ref": "feat/stellar-deployment-manifest",
     "path": "deployments/manifest.json",
-    "commit": "9b594cb9c0580391214163757735b491e32c4c96",
-    "manifestSha": "dae7d554bac5dd774a21195c16618743a528727a13abe136aaec696b03f3c064",
-    "canonicalUrl": "https://raw.githubusercontent.com/wraith-protocol/contracts/9b594cb9c0580391214163757735b491e32c4c96/deployments/manifest.json"
+    "commit": "decda47e5438606e48a219ccc226877cbdb3fce2",
+    "manifestSha": "b3127b6f15f359eab26926125ec58e6961a4c22ecfb0349be197c72d72867b68",
+    "canonicalUrl": "https://raw.githubusercontent.com/wraith-protocol/contracts/decda47e5438606e48a219ccc226877cbdb3fce2/deployments/manifest.json"
   },
   "manifest": {
     "$schema": "./schema/v1.json",
@@ -96,7 +96,7 @@
             "sourceCommit": null,
             "provenance": {
               "status": "unverifiable",
-              "reason": "Historical record reconstructed from chain state (deployed 2026-04-11, predating the initial repository commit); no source commit has been shown to reproduce the artifact hash."
+              "reason": "Historical record deployed 2026-04-11 (predating initial commit 2026-04-13). Local rebuild of 42ac1226 with rustc 1.93.1 + soroban-sdk 22.0.11 produces the exact 2929-byte unoptimized WASM, differing only in 177 host-dependent Rust symbol hash bytes in the unstripped name section."
             },
             "artifactHash": {
               "algorithm": "sha256",
@@ -119,7 +119,7 @@
             "sourceCommit": null,
             "provenance": {
               "status": "unverifiable",
-              "reason": "Historical record reconstructed from chain state (deployed 2026-04-11, predating the initial repository commit); no source commit has been shown to reproduce the artifact hash."
+              "reason": "Historical record deployed 2026-04-11 (predating initial commit 2026-04-13). Local rebuild of 42ac1226 with rustc 1.93.1 + soroban-sdk 22.0.11 + stellar contract optimize produces 8147 bytes vs 8151 bytes on-chain due to optimizer/CLI version drift."
             },
             "artifactHash": {
               "algorithm": "sha256",

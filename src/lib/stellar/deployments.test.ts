@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Networks, StrKey } from '@stellar/stellar-sdk';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pinned from './canonical-manifest.pinned.json';
@@ -113,23 +115,30 @@ function demoManifestSource(table: Record<string, Record<string, string>> = {}):
   ].join('\n');
 }
 
-function runManifestCheck(pinnedJson: unknown, demoManifestSourceText?: string) {
+const execFileAsync = promisify(execFile);
+
+function createManifestCheckDir(pinnedJson: unknown, demoManifestSourceText?: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'stellar-manifest-'));
+  mkdirSync(join(dir, 'src/lib/stellar'), { recursive: true });
+  mkdirSync(join(dir, 'scripts'), { recursive: true });
+  writeFileSync(
+    join(dir, 'src/lib/stellar/canonical-manifest.pinned.json'),
+    `${JSON.stringify(pinnedJson, null, 2)}\n`,
+  );
+  writeFileSync(
+    join(dir, 'src/lib/stellar/deployment-manifest.ts'),
+    demoManifestSourceText ?? readFileSync(DEMO_MANIFEST_PATH, 'utf8'),
+  );
+  writeFileSync(
+    join(dir, 'scripts/check-stellar-deployment-manifest.mjs'),
+    readFileSync(SCRIPT_PATH, 'utf8'),
+  );
+  return dir;
+}
+
+function runManifestCheck(pinnedJson: unknown, demoManifestSourceText?: string) {
+  const dir = createManifestCheckDir(pinnedJson, demoManifestSourceText);
   try {
-    mkdirSync(join(dir, 'src/lib/stellar'), { recursive: true });
-    mkdirSync(join(dir, 'scripts'), { recursive: true });
-    writeFileSync(
-      join(dir, 'src/lib/stellar/canonical-manifest.pinned.json'),
-      `${JSON.stringify(pinnedJson, null, 2)}\n`,
-    );
-    writeFileSync(
-      join(dir, 'src/lib/stellar/deployment-manifest.ts'),
-      demoManifestSourceText ?? readFileSync(DEMO_MANIFEST_PATH, 'utf8'),
-    );
-    writeFileSync(
-      join(dir, 'scripts/check-stellar-deployment-manifest.mjs'),
-      readFileSync(SCRIPT_PATH, 'utf8'),
-    );
     execFileSync('node', ['scripts/check-stellar-deployment-manifest.mjs'], {
       cwd: dir,
       encoding: 'utf8',
@@ -140,6 +149,58 @@ function runManifestCheck(pinnedJson: unknown, demoManifestSourceText?: string) 
     return { ok: false, output: String(e.stderr || e.stdout || e.message) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function runManifestCheckAsync(
+  pinnedJson: unknown,
+  args: string[],
+  env: Record<string, string> = {},
+) {
+  const dir = createManifestCheckDir(pinnedJson);
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'node',
+      ['scripts/check-stellar-deployment-manifest.mjs', ...args],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, ...env },
+      },
+    );
+    return { ok: true, output: `${stdout}${stderr}` };
+  } catch (e: any) {
+    return { ok: false, output: String(e.stderr || e.stdout || e.message) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withCanonicalServer(
+  routes: Record<string, string>,
+  fn: (baseUrl: string) => Promise<void>,
+) {
+  const server = createServer((req, res) => {
+    const body = routes[req.url ?? ''];
+    if (body === undefined) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    server.close();
+    throw new Error('Could not determine local canonical server port');
+  }
+  try {
+    await fn(`http://127.0.0.1:${address.port}`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
 
@@ -207,6 +268,96 @@ describe('Stellar deployment manifest', () => {
   it('passes the manifest check for the current pinned canonical source', () => {
     const result = runManifestCheck(pinned);
     expect(result.ok, result.output).toBe(true);
+  });
+
+  it('verifies the pinned SHA-256 against the exact remote canonical bytes', async () => {
+    const canonicalJson = `${JSON.stringify(pinned.manifest, null, 2)}\n`;
+    const canonicalPath = `/${pinned.source.commit}/canonical.json`;
+    const remotePinned = {
+      ...pinned,
+      source: { ...pinned.source, canonicalUrl: canonicalPath },
+    };
+    await withCanonicalServer({ [canonicalPath]: canonicalJson }, async (baseUrl) => {
+      remotePinned.source.canonicalUrl = `${baseUrl}${canonicalPath}`;
+      const result = await runManifestCheckAsync(remotePinned, ['--verify-remote']);
+      expect(result.ok, result.output).toBe(true);
+      expect(result.output).toContain('canonical source verified');
+    });
+  });
+
+  it('fails remote verification when the canonical file bytes drift from the pin', async () => {
+    const mutatedManifest = structuredClone(pinned.manifest) as any;
+    mutatedManifest.deployments.find(
+      (dep: any) => dep.chain === 'stellar',
+    ).contracts[0].provenance.reason = 'Changed canonical provenance';
+    const remoteJson = `${JSON.stringify(mutatedManifest, null, 2)}\n`;
+    const canonicalPath = `/${pinned.source.commit}/canonical.json`;
+    const remotePinned = {
+      ...pinned,
+      source: { ...pinned.source, canonicalUrl: canonicalPath },
+    };
+    await withCanonicalServer({ [canonicalPath]: remoteJson }, async (baseUrl) => {
+      remotePinned.source.canonicalUrl = `${baseUrl}${canonicalPath}`;
+      const result = await runManifestCheckAsync(remotePinned, ['--verify-remote']);
+      expect(result.ok).toBe(false);
+      expect(result.output).toMatch(/Remote canonical manifest SHA-256 mismatch/);
+    });
+  });
+
+  it('rejects an unmerged canonical revision when --require-merged is set', async () => {
+    const canonicalJson = `${JSON.stringify(pinned.manifest, null, 2)}\n`;
+    const canonicalPath = `/${pinned.source.commit}/canonical.json`;
+    const repoPath = `/repos/${pinned.source.repo}`;
+    const comparePath = `${repoPath}/compare/develop...${pinned.source.commit}`;
+    const remotePinned = {
+      ...pinned,
+      source: { ...pinned.source, canonicalUrl: canonicalPath },
+    };
+    await withCanonicalServer(
+      {
+        [canonicalPath]: canonicalJson,
+        [repoPath]: JSON.stringify({ default_branch: 'develop' }),
+        [comparePath]: JSON.stringify({ status: 'ahead' }),
+      },
+      async (baseUrl) => {
+        remotePinned.source.canonicalUrl = `${baseUrl}${canonicalPath}`;
+        const result = await runManifestCheckAsync(
+          remotePinned,
+          ['--verify-remote', '--require-merged'],
+          { GITHUB_API_URL: baseUrl },
+        );
+        expect(result.ok).toBe(false);
+        expect(result.output).toMatch(/not merged into develop/);
+      },
+    );
+  });
+
+  it('accepts a merged canonical revision when --require-merged is set', async () => {
+    const canonicalJson = `${JSON.stringify(pinned.manifest, null, 2)}\n`;
+    const canonicalPath = `/${pinned.source.commit}/canonical.json`;
+    const repoPath = `/repos/${pinned.source.repo}`;
+    const comparePath = `${repoPath}/compare/develop...${pinned.source.commit}`;
+    const remotePinned = {
+      ...pinned,
+      source: { ...pinned.source, canonicalUrl: canonicalPath },
+    };
+    await withCanonicalServer(
+      {
+        [canonicalPath]: canonicalJson,
+        [repoPath]: JSON.stringify({ default_branch: 'develop' }),
+        [comparePath]: JSON.stringify({ status: 'behind' }),
+      },
+      async (baseUrl) => {
+        remotePinned.source.canonicalUrl = `${baseUrl}${canonicalPath}`;
+        const result = await runManifestCheckAsync(
+          remotePinned,
+          ['--verify-remote', '--require-merged'],
+          { GITHUB_API_URL: baseUrl },
+        );
+        expect(result.ok, result.output).toBe(true);
+        expect(result.output).toContain('merged into default branch');
+      },
+    );
   });
 
   it('rejects an independently authored Stellar ID when canonical has no record', () => {

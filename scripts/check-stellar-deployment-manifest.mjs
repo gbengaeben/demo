@@ -16,6 +16,13 @@
  *  - canonical Stellar records must be accounted for in the demo table
  *  - every deployed contract ID is a valid Stellar contract address
  *  - unsupported canonical Stellar networks fail closed
+ *
+ * Optional flags:
+ *  - `--verify-remote`: fetch source.canonicalUrl and require the exact bytes to
+ *    match source.manifestSha and source.manifest, so the pin is verified against
+ *    the real canonical file rather than only internal JSON consistency.
+ *  - `--require-merged`: additionally require source.commit to be reachable from
+ *    the canonical repo's default branch (use once the canonical records land).
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -215,7 +222,82 @@ function sha256Hex(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-function main() {
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, index) => deepEqual(item, b[index]))
+    );
+  }
+  if (typeof a !== 'object') return false;
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  return (
+    keysA.length === keysB.length &&
+    keysA.every((key, index) => key === keysB[index] && deepEqual(a[key], b[key]))
+  );
+}
+
+function githubHeaders() {
+  return process.env.GITHUB_TOKEN
+    ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json' }
+    : { Accept: 'application/vnd.github+json' };
+}
+
+async function fetchText(url) {
+  const response = await fetch(url, { headers: githubHeaders() });
+  if (!response.ok) {
+    throw new Error(`GET ${url} failed with HTTP ${response.status}`);
+  }
+  return Buffer.from(await response.arrayBuffer());
+}
+
+async function verifyCanonicalRemote(pinned, requireMerged) {
+  const bytes = await fetchText(pinned.source.canonicalUrl);
+  const remoteSha = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (remoteSha !== pinned.source.manifestSha) {
+    fail(
+      `Remote canonical manifest SHA-256 mismatch (pinned ${pinned.source.manifestSha}, ` +
+        `fetched ${remoteSha} from ${pinned.source.canonicalUrl}). Regenerate the pin from the ` +
+        'canonical revision before updating the demo table.',
+    );
+    return;
+  }
+
+  const remote = JSON.parse(bytes.toString('utf8'));
+  if (!deepEqual(remote, pinned.manifest)) {
+    fail(
+      'Remote canonical manifest content differs from the pinned snapshot even though its digest matches. ' +
+        'Regenerate the pin from the canonical revision.',
+    );
+    return;
+  }
+
+  if (requireMerged) {
+    const apiUrl = `${process.env.GITHUB_API_URL || 'https://api.github.com'}/repos/${pinned.source.repo}`;
+    const repo = JSON.parse((await fetchText(apiUrl)).toString('utf8'));
+    const compareUrl = `${apiUrl}/compare/${repo.default_branch}...${pinned.source.commit}`;
+    const comparison = JSON.parse((await fetchText(compareUrl)).toString('utf8'));
+    if (comparison.status !== 'behind' && comparison.status !== 'identical') {
+      fail(
+        `Pinned commit ${pinned.source.commit} is not merged into ${repo.default_branch} ` +
+          `(compare status: ${comparison.status}). Wait for the canonical records to land, then ` +
+          'regenerate the pin from the merged revision.',
+      );
+      return;
+    }
+  }
+
+  console.log(
+    `deployment-manifest: canonical source verified (${pinned.source.canonicalUrl}, sha256 ${remoteSha.slice(0, 12)})${requireMerged ? ', merged into default branch' : ''}`,
+  );
+}
+
+async function main() {
   const pinned = normalizePinned(readJson(PINNED_PATH));
   const canonicalJson = `${JSON.stringify(pinned.manifest, null, 2)}\n`;
   const manifestSha = sha256Hex(canonicalJson);
@@ -268,10 +350,25 @@ function main() {
   console.log(
     `deployment-manifest: ok (pinned ${pinned.source.repo}@${pinned.source.commit.slice(0, 12)} ${pinned.source.path}, sha256 ${pinned.source.manifestSha.slice(0, 12)}; stellar: ${stellarSummary})`,
   );
+
+  if (verifyRemote) {
+    await verifyCanonicalRemote(pinned, requireMerged);
+  }
 }
 
+const allowedFlags = new Set(['--verify-remote', '--require-merged']);
+const flags = process.argv.slice(2);
+for (const flag of flags) {
+  if (!allowedFlags.has(flag)) {
+    fail(`Unknown flag "${flag}". Supported flags: ${[...allowedFlags].join(', ')}.`);
+    process.exit(1);
+  }
+}
+const verifyRemote = flags.includes('--verify-remote');
+const requireMerged = flags.includes('--require-merged');
+
 try {
-  main();
+  await main();
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
 }

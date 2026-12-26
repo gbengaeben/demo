@@ -35,9 +35,14 @@ jobs:
       - run: pnpm build
 
       # Fails when the demo's Stellar deployment IDs drift from the pinned
-      # canonical manifest revision. Update the pinned snapshot and manifest
-      # together only after reviewing the canonical contracts deployment.
+      # canonical manifest revision. The remote check verifies the pinned SHA
+      # against the actual canonical file so a local digest alone cannot pass.
+      # Update the pinned snapshot and manifest together only after reviewing
+      # the canonical contracts deployment.
       - run: pnpm check:stellar-manifest
+      - run: pnpm check:stellar-manifest:remote
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # Fails when the initial load, the Stellar scanner worker, or any
       # lazy-loaded route/chain chunk grows past its budget. See
